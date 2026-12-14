@@ -1,4 +1,4 @@
-"""Laufzeitmessung der Lieferkette, ein Lauf je Ausbaustufe.
+"""Laufzeitmessung der Lieferkette als Messreihe über beide Ausbaustufen.
 
 Gemessen wird mit time.perf_counter(). Die Uhr ist monoton und hat die
 höchste verfügbare Auflösung. Verwendet werden nur Differenzen zweier Aufrufe.
@@ -26,6 +26,21 @@ ist für jede abgelegte Datei (Blob) ihre exakte Größe angegeben.
                        Tag sha256-<digest>.att (AN4)
 Stückliste und Nachweis gibt es nur in der verifizierbaren Kette.
 
+Je Lauf wird außerdem die Dauer jedes Tasks im Build erfasst. Start- und
+Endzeit stehen im Status der TaskRuns (startTime, completionTime). Tekton gibt
+sie in ganzen Sekunden an. Die Task-Zeiten sind daher auf eine Sekunde genau.
+
+Messreihe: Mit --runs N werden N gewertete Läufe je Ausbaustufe gemessen. Davor
+laufen --warmup Aufwärmläufe (Standard 1 bei einer Messreihe). Sie füllen die
+Caches nach dem Start der Cluster und werden mit aufwaermen=1 markiert, damit
+die Auswertung sie auslassen kann. Die Ausbaustufen wechseln sich ab, und ihre
+Reihenfolge dreht sich in jeder Runde um (A B, B A, ...). So treffen
+Schwankungen des Rechners beide Stufen gleich. Alle Läufe einer Messreihe
+tragen dieselbe Kennung in der Spalte serie (Startzeit der Reihe).
+Schlägt ein Lauf fehl, wird er übersprungen. Nach drei Fehlern in Folge bricht
+die Messreihe ab. Jeder Lauf wird sofort gespeichert, ein Abbruch mit Ctrl+C
+verliert daher keine fertigen Läufe.
+
 Genauigkeit: Der Abschluss eines PipelineRuns wird alle POLL Sekunden über
 kubectl abgefragt. Die Messwerte sind daher auf etwa eine Sekunde genau.
 
@@ -33,9 +48,12 @@ Voraussetzungen: beide Ketten eingerichtet und erreichbar. In der
 verifizierbaren Kette ist der aktuelle Stand von main freigegeben (AN2b).
 
 Aufruf im Hauptordner des Repos:
-  python3 Measure/measure.py                     # beide Ausbaustufen
+  python3 Measure/measure.py                     # ein Lauf je Ausbaustufe
   python3 Measure/measure.py --variant hardened  # nur eine
-Ergebnis: Ausgabe auf der Konsole und eine Zeile je Lauf in Measure/results.csv.
+  python3 Measure/measure.py --runs 20           # Messreihe, 1 Aufwärmlauf + 20 Läufe je Stufe
+Über make: make measure RUNS=20 (optional WARMUP=..., VARIANT=...).
+Ergebnis: eine Zeile je Lauf in Measure/results.csv und eine Zeile je Task in
+Measure/results-tasks.csv.
 """
 
 from __future__ import annotations
@@ -54,7 +72,12 @@ import lib  # noqa: E402  (Varianten-Konfiguration und kubectl-Helfer)
 
 RESULTS = ROOT / "Measure" / "results.csv"
 FIELDS = ["zeitpunkt", "variante", "build", "nachweis", "deploy", "zulassung", "gesamt",
-          "groesse_image", "groesse_stueckliste", "groesse_nachweis"]
+          "groesse_image", "groesse_stueckliste", "groesse_nachweis",
+          "serie", "lauf", "aufwaermen", "pod_neu"]
+TASK_RESULTS = ROOT / "Measure" / "results-tasks.csv"
+TASK_FIELDS = ["serie", "lauf", "aufwaermen", "variante", "pipelinerun", "task", "dauer"]
+MEASURED = FIELDS[2:10]  # Messgrößen, die auf der Konsole ausgegeben werden
+MAX_FAILURES = 3         # Fehler in Folge, nach denen die Messreihe abbricht
 MANIFEST_TYPES = ("application/vnd.oci.image.manifest.v1+json, "
                   "application/vnd.docker.distribution.manifest.v2+json")
 POLL = 0.5  # Abfrageintervall in Sekunden
@@ -129,8 +152,9 @@ def generation(cfg: dict) -> str:
 
 
 # ---- Messschritte ------------------------------------------------------- #
-def deploy(cfg: dict, build_run: str) -> None:
-    """Deploy-Pipeline starten und warten, bis der neue Pod läuft."""
+def deploy(cfg: dict, build_run: str) -> bool:
+    """Deploy-Pipeline starten und warten, bis der neue Pod läuft.
+    Liefert False, wenn das Deployment unverändert blieb (kein neuer Pod)."""
     before = generation(cfg)
     if cfg.get("image_repo"):  # verifizierbare Kette: Image über den Digest (AN6)
         image = f"{cfg['image_repo']}@{built_digest(cfg, build_run)}"
@@ -142,6 +166,8 @@ def deploy(cfg: dict, build_run: str) -> None:
                         "-n", cfg["deploy_ns"], "--timeout=180s"))
     if generation(cfg) == before:
         print("    ! Deployment unverändert (gleicher Digest), kein neuer Pod gestartet")
+        return False
+    return True
 
 
 def admission(cfg: dict) -> float:
@@ -153,6 +179,28 @@ def admission(cfg: dict) -> float:
                         f"--image={image}", "--restart=Never",
                         "--dry-run=server", "-o", "name"))
     return time.perf_counter() - t0
+
+
+def parse_time(value: str) -> datetime.datetime:
+    """Zeitstempel von Kubernetes (RFC 3339, z. B. 2026-11-27T10:00:00Z)."""
+    return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def task_durations(cfg: dict, pipelinerun: str) -> list[tuple[str, float]]:
+    """Dauer jedes Tasks eines PipelineRuns aus startTime und completionTime
+    der TaskRuns, sortiert nach dem Start."""
+    out = get(cfg, "get", "taskrun", "-l", f"tekton.dev/pipelineRun={pipelinerun}",
+              "-o", "json")
+    tasks = []
+    for item in json.loads(out or "{}").get("items", []):
+        status = item.get("status", {})
+        if not status.get("startTime") or not status.get("completionTime"):
+            continue
+        name = item["metadata"].get("labels", {}).get("tekton.dev/pipelineTask",
+                                                      item["metadata"]["name"])
+        start, end = parse_time(status["startTime"]), parse_time(status["completionTime"])
+        tasks.append((start, name, (end - start).total_seconds()))
+    return [(name, seconds) for _, name, seconds in sorted(tasks)]
 
 
 def manifest(api, repo: str, ref: str) -> dict | None:
@@ -189,13 +237,9 @@ def sizes(cfg: dict, digest: str) -> dict:
         }
 
 
-def measure(variant: str) -> dict | None:
+def measure(variant: str) -> tuple[dict, list[tuple[str, float]]]:
+    """Ein Messlauf einer Ausbaustufe. Liefert die Messwerte und die Task-Zeiten."""
     cfg = lib.VARIANTS[variant]
-    ok, why = lib.variant_reachable(cfg)
-    if not ok:
-        print(f"{variant}: übersprungen ({why})")
-        return None
-    print(f"{variant}: Messlauf startet")
 
     t0 = time.perf_counter()
     build_run = start_pipelinerun(cfg, cfg["distribute_run"], REVISION=remote_sha(cfg))
@@ -204,10 +248,10 @@ def measure(variant: str) -> dict | None:
     if variant == "hardened":
         wait_signed(cfg, build_run)
     t2 = time.perf_counter()
-    deploy(cfg, build_run)
+    new_pod = deploy(cfg, build_run)
     t3 = time.perf_counter()
 
-    return {
+    row = {
         "zeitpunkt": datetime.datetime.now().isoformat(timespec="seconds"),
         "variante": variant,
         "build": round(t1 - t0, 1),
@@ -216,46 +260,108 @@ def measure(variant: str) -> dict | None:
         "zulassung": round(admission(cfg), 2),
         "gesamt": round(t3 - t0, 1),
         **sizes(cfg, built_digest(cfg, build_run)),
+        "pod_neu": int(new_pod),
     }
+    tasks = [(build_run, name, round(seconds, 1))
+             for name, seconds in task_durations(cfg, build_run)]
+    return row, tasks
 
 
-def save(row: dict) -> None:
-    new = not RESULTS.exists()
-    if not new:  # ältere Datei mit weniger Spalten: Kopfzeile ergänzen
-        with RESULTS.open(newline="") as fh:
+def save(path: Path, fields: list[str], rows: list[dict]) -> None:
+    """Hängt Zeilen an eine CSV-Datei an. Hat eine ältere Datei weniger
+    Spalten, wird die Kopfzeile ergänzt. Alte Zeilen bleiben erhalten."""
+    new = not path.exists()
+    if not new:
+        with path.open(newline="") as fh:
             reader = csv.DictReader(fh)
-            if reader.fieldnames != FIELDS:
+            if reader.fieldnames != fields:
                 old = list(reader)
-                with RESULTS.open("w", newline="") as out:
-                    writer = csv.DictWriter(out, fieldnames=FIELDS, restval="")
+                with path.open("w", newline="") as out:
+                    writer = csv.DictWriter(out, fieldnames=fields, restval="")
                     writer.writeheader()
                     writer.writerows(old)
-    with RESULTS.open("a", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=FIELDS)
+    with path.open("a", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fields, restval="")
         if new:
             writer.writeheader()
-        writer.writerow(row)
+        writer.writerows(rows)
+
+
+def schedule(variants: list[str], rounds: int) -> list[tuple[int, str]]:
+    """Reihenfolge der Läufe. Die Stufen wechseln sich ab, und ihre Reihenfolge
+    dreht sich in jeder Runde um (A B, B A, A B, ...)."""
+    plan = []
+    for r in range(rounds):
+        order = variants if r % 2 == 0 else list(reversed(variants))
+        plan += [(r + 1, v) for v in order]
+    return plan
+
+
+
+def print_report(row: dict) -> None:
+    for key in MEASURED:
+        if row[key] == "":
+            continue
+        if key.startswith("groesse_"):
+            print(f"    {key:<20} {row[key] / 1024:>9.1f} KiB")
+        else:
+            print(f"    {key:<20} {row[key]:>9} s")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Laufzeitmessung der Lieferkette")
     parser.add_argument("--variant", choices=list(lib.VARIANTS),
                         help="nur diese Ausbaustufe messen (Standard: beide)")
+    parser.add_argument("--runs", type=int, default=1,
+                        help="gewertete Läufe je Ausbaustufe (Standard: 1)")
+    parser.add_argument("--warmup", type=int, default=None,
+                        help="Aufwärmläufe je Ausbaustufe vor der Messreihe "
+                             "(Standard: 1 bei --runs > 1, sonst 0)")
     args = parser.parse_args()
+    warmup = args.warmup if args.warmup is not None else (1 if args.runs > 1 else 0)
+    if args.runs < 1 or warmup < 0:
+        parser.error("--runs muss mindestens 1 sein, --warmup mindestens 0")
 
-    for variant in [args.variant] if args.variant else list(lib.VARIANTS):
-        row = measure(variant)
-        if row is None:
+    variants = [args.variant] if args.variant else list(lib.VARIANTS)
+    plan = schedule(variants, warmup + args.runs)
+
+    for variant in variants:
+        ok, why = lib.variant_reachable(lib.VARIANTS[variant])
+        if not ok:
+            print(f"{variant}: nicht erreichbar ({why}). Messreihe nicht gestartet.")
+            return 1
+
+    serie = datetime.datetime.now().isoformat(timespec="seconds")
+    failures = done = 0
+    for i, (lauf, variant) in enumerate(plan, 1):
+        warm = int(lauf <= warmup)
+        print(f"[{i}/{len(plan)}] Runde {lauf}, {variant}"
+              f"{' (Aufwärmen)' if warm else ''}: Messlauf startet")
+        try:
+            row, tasks = measure(variant)
+        except KeyboardInterrupt:
+            print("Abgebrochen. Fertige Läufe sind gespeichert.")
+            return 130
+        except Exception as exc:  # ein fehlgeschlagener Lauf beendet die Reihe nicht
+            failures += 1
+            print(f"    ! Lauf fehlgeschlagen: {exc}")
+            if failures >= MAX_FAILURES:
+                print(f"{MAX_FAILURES} Fehler in Folge, Messreihe abgebrochen.")
+                return 1
             continue
-        save(row)
-        for key in FIELDS[2:]:
-            if row[key] == "":
-                continue
-            if key.startswith("groesse_"):
-                print(f"    {key:<20} {row[key] / 1024:>9.1f} KiB")
-            else:
-                print(f"    {key:<20} {row[key]:>9} s")
-    print(f"Ergebnisse angehängt an {RESULTS.relative_to(ROOT)}")
+        failures = 0
+        done += 1
+        meta = {"serie": serie, "lauf": lauf, "aufwaermen": warm}
+        save(RESULTS, FIELDS, [{**row, **meta}])
+        save(TASK_RESULTS, TASK_FIELDS,
+             [{**meta, "variante": variant, "pipelinerun": run, "task": name, "dauer": sec}
+              for run, name, sec in tasks])
+        print_report(row)
+        for _, name, sec in tasks:
+            print(f"      task {name:<22} {sec:>7} s")
+
+    print(f"{done} von {len(plan)} Läufen gespeichert (Serie {serie}) in "
+          f"{RESULTS.relative_to(ROOT)} und {TASK_RESULTS.relative_to(ROOT)}")
     return 0
 
 

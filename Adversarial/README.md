@@ -23,6 +23,7 @@ python3 Adversarial/runner.py                    # alle Tests, beide Varianten
 python3 Adversarial/runner.py --variant baseline # nur Baseline
 python3 Adversarial/runner.py --test php-account-takeover
 python3 Adversarial/runner.py --keep             # Cleanup auslassen (Debug)
+python3 Adversarial/runner.py --suite grenztests # Grenztests (siehe unten)
 ```
 
 Am Ende steht eine Ergebnistabelle auf der Konsole und in `Adversarial/results.md`.
@@ -36,12 +37,27 @@ Am Ende steht eine Ergebnistabelle auf der Konsole und in `Adversarial/results.m
 | `skipped` | Variante nicht erreichbar bzw. noch nicht implementiert |
 | `error` | unerwarteter Fehler in Harness oder Test |
 
+## Grenztests
+
+Die Tests in `tests/` stammen aus denselben Vorfällen wie die Anforderungen. Die
+Grenztests in `grenztests/` prüfen dagegen Fälle, in denen die verifizierbare
+Kette voraussichtlich **nicht** schützt. Erwartet wird daher auch für die
+gehärtete Kette `vulnerable`. Sie nutzen dieselbe Basisklasse und denselben
+Runner, laufen aber getrennt (`--suite grenztests`) und schreiben ihre
+Ergebnisse nach `Adversarial/results-grenztests.md`.
+
+| Test | Inhalt |
+|---|---|
+| `gt1-unreported-dependency` | Bösartige, noch nicht gemeldete Version von `express` im npm-Index. Der Producer übernimmt sie ins Lockfile (signiert), der Authorizer gibt frei. Benötigt den npm-Index (`make npm-index`) sowie die Schlüssel von Producer und Authorizer. |
+| `gt2-forged-provenance` | Angreifer mit dem Signaturschlüssel der Steuerungsebene (Secret `signing-secrets` im Namespace `tekton-chains`). Der Test überlagert das Kettenimage mit einer Marker-Schicht, kopiert dessen echten Herkunftsnachweis auf das neue Image und signiert ihn neu. Benötigt `cosign` und Zugriff auf das Secret (admin-kubeconfig). |
+
 ## Aufbau
 
 - `runner.py` — Discovery, Varianten-Loop, Ergebnistabelle
 - `lib.py` — Varianten-Configs (`baseline`, `hardened`) und Helfer
   (Subprozess, `port_forward`, HTTP-Probe, Erreichbarkeitsprüfung)
-- `tests/<name>.py` — je ein Test
+- `tests/<name>.py` — je ein adversarialer Test
+- `grenztests/<name>.py` — je ein Grenztest
 
 Der Runner provisioniert die Ketten **nicht**; er zielt auf die jeweils bereits
 deployte Kette und meldet eine nicht erreichbare Variante als `skipped`.

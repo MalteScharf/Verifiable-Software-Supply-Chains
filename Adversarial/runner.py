@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Runner für die adversarialen Tests.
 
-Findet alle AttackTest-Unterklassen in Adversarial/tests/ und führt jede gegen
-jede Variante (Baseline und gehärtet) aus. Pro Test/Variante wird berichtet, was
+Findet alle AttackTest-Unterklassen einer Testreihe und führt jede gegen jede
+Variante (Baseline und gehärtet) aus. Die adversarialen Tests liegen in
+Adversarial/tests/, die Grenztests in Adversarial/grenztests/. Pro Test/Variante wird berichtet, was
 passiert ist — es gibt keinen Soll-/Ist-Vergleich. Die Interpretation (Baseline
 verwundbar, gehärtet blockiert) liest die Auswertung ab.
 
@@ -11,6 +12,7 @@ Aufruf:
     python3 Adversarial/runner.py --variant baseline    # nur Baseline
     python3 Adversarial/runner.py --test php-account-takeover
     python3 Adversarial/runner.py --keep                # Cleanup auslassen (Debug)
+    python3 Adversarial/runner.py --suite grenztests    # Grenztests statt adversarialer Tests
 
 Outcomes:
     vulnerable  Angriff durchgelaufen, Backdoor erreichbar
@@ -34,6 +36,14 @@ sys.path.insert(0, str(HERE))  # macht `import lib` in den Test-Modulen auffindb
 
 import lib  # noqa: E402
 
+# Testreihen: Ordner, Ergebnisdatei und Überschrift der Ergebnisdatei.
+# Die Grenztests prüfen Fälle, in denen die verifizierbare Kette voraussichtlich
+# nicht schützt. Sie werden getrennt ausgeführt und ausgewertet.
+SUITES = {
+    "adversarial": ("tests", "results.md", "Ergebnisse adversariale Tests"),
+    "grenztests": ("grenztests", "results-grenztests.md", "Ergebnisse Grenztests"),
+}
+
 
 @dataclass
 class Result:
@@ -43,10 +53,11 @@ class Result:
     detail: str
 
 
-def discover_tests(test_filter: str | None = None) -> list[type[lib.AttackTest]]:
-    """Lädt die Module in tests/ und sammelt die AttackTest-Unterklassen."""
+def discover_tests(folder: str = "tests",
+                   test_filter: str | None = None) -> list[type[lib.AttackTest]]:
+    """Lädt die Module im Ordner der Testreihe und sammelt die AttackTest-Unterklassen."""
     classes: list[type[lib.AttackTest]] = []
-    for path in sorted((HERE / "tests").glob("*.py")):
+    for path in sorted((HERE / folder).glob("*.py")):
         if path.name.startswith("_"):
             continue
         spec = importlib.util.spec_from_file_location(path.stem, path)
@@ -103,9 +114,10 @@ def print_table(results: list[Result]) -> None:
     print()
 
 
-def write_markdown(results: list[Result], path: Path) -> None:
+def write_markdown(results: list[Result], path: Path,
+                   title: str = "Ergebnisse adversariale Tests") -> None:
     lines = [
-        "# Ergebnisse adversariale Tests",
+        f"# {title}",
         "",
         "| Test | Variante | Outcome | Detail |",
         "|---|---|---|---|",
@@ -121,10 +133,13 @@ def main() -> int:
     parser.add_argument("--variant", choices=["baseline", "hardened", "all"], default="all")
     parser.add_argument("--test", default=None, help="nur diesen Test (META id oder Klassenname)")
     parser.add_argument("--keep", action="store_true", help="Cleanup auslassen (Debug)")
+    parser.add_argument("--suite", choices=list(SUITES), default="adversarial",
+                        help="Testreihe: adversariale Tests (Standard) oder Grenztests")
     args = parser.parse_args()
+    folder, results_file, title = SUITES[args.suite]
 
     variants = ["baseline", "hardened"] if args.variant == "all" else [args.variant]
-    tests = discover_tests(args.test)
+    tests = discover_tests(folder, args.test)
     if not tests:
         print("Keine Tests gefunden.", file=sys.stderr)
         return 1
@@ -141,13 +156,19 @@ def main() -> int:
         print(f"\n== Variante '{variant}' ==")
         for cls in tests:
             print(f"\n[{variant}] {cls.META['id']} — {cls.META.get('title', '')}")
+            only = cls.META.get("variants")
+            if only and variant not in only:
+                detail = "nur für Variante(n) " + ", ".join(only)
+                print(f"    = skipped: {detail}")
+                results.append(Result(cls.META["id"], variant, "skipped", detail))
+                continue
             outcome, detail = run_one(cls(variant, cfg), keep=args.keep)
             print(f"    = {outcome}: {detail}")
             results.append(Result(cls.META["id"], variant, outcome, detail))
 
     print_table(results)
-    results_path = HERE / "results.md"
-    write_markdown(results, results_path)
+    results_path = HERE / results_file
+    write_markdown(results, results_path, title)
     print(f"Ergebnistabelle geschrieben: {results_path}")
 
     # Exit != 0 nur bei Harness-/Testfehler, nicht bei einem gültigen Outcome.

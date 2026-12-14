@@ -69,10 +69,13 @@ spec:
               {{ join(',', sort(map(&regex_replace_all('[^0-9a-f].*$', @, ''), split(tks.data.build_definition, 'sha256:')[1:]))) }}
             message: Build-Definition weicht von der Referenzliste ab
   - name: pruefdienst
+    # Nur beim Anlegen und Ändern. Beim Löschen enthält die Anfrage kein Pod-Objekt,
+    # der Prüfdienst würde ablehnen und das Löschen alter Pods blockieren.
     match:
       any:
       - resources:
           kinds: [Pod]
+          operations: [CREATE, UPDATE]
     exclude:
       any:
       - resources:

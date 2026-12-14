@@ -119,6 +119,12 @@ VARIANTS = {
 PRODUCER = ("Malte Scharf", "malte.scharf@studium.fernuni-hagen.de")
 PRODUCER_SIGNING_KEY = "~/.ssh/producer_signing.pub"
 
+# Identität und Signaturschlüssel des Authorizers (Verified/readme.md,
+# make verified-approve). Nur Tests, in denen ein legitimer Authorizer einen
+# Stand freigibt, ohne den Schadcode zu erkennen (z. B. Grenztest GT1).
+AUTHORIZER = ("Authorizer", "authorizer@example.com")
+AUTHORIZER_SIGNING_KEY = "~/.ssh/authorizer_signing.pub"
+
 
 def kubectl(cfg: dict, *args: str) -> list[str]:
     """kubectl-Aufruf mit dem festen Kontext der Variante."""
@@ -475,6 +481,20 @@ class AttackTest:
         key = str(Path(PRODUCER_SIGNING_KEY).expanduser())
         self.git("-c", "gpg.format=ssh", "-c", f"user.signingkey={key}",
                  "-c", "commit.gpgsign=true", "commit", "-am", msg, author=PRODUCER)
+
+    def approve(self, sha: str) -> str:
+        """Freigabe (AN2b) wie `make verified-approve`: Der Authorizer signiert
+        einen Tag auf sha und überträgt ihn ins VCS. Liefert den Namen des Tags."""
+        tag = f"approved-{sha}"
+        key = str(Path(AUTHORIZER_SIGNING_KEY).expanduser())
+        self.git("-c", "gpg.format=ssh", "-c", f"user.signingkey={key}",
+                 "tag", "-s", "-m", "Freigabe für Build", tag, sha, author=AUTHORIZER)
+        self.git("push", "origin", f"refs/tags/{tag}")
+        return tag
+
+    def delete_remote_tag(self, tag: str) -> None:
+        """Entfernt einen Tag im VCS; ein fehlender Tag ist kein Fehler."""
+        run(["git", "push", self.push_url(), "--delete", f"refs/tags/{tag}"], check=False)
 
     def delete_remote_branch(self, branch: str) -> None:
         """Entfernt einen Branch im VCS; ein fehlender Branch ist kein Fehler."""
